@@ -722,6 +722,11 @@ bool Http3AsyncClient::EnsureConnected(uint32_t timeout_ms) {
         return true;
     }
 
+    // The event loop task cannot reconnect or join itself after a disconnect.
+    if (xTaskGetCurrentTaskHandle() == event_loop_task_) {
+        return false;
+    }
+
     // Cleanup stale connection if needed
     if (needs_cleanup_.load()) {
         ESP_LOGI(TAG, "Cleaning up stale connection...");
@@ -873,7 +878,9 @@ bool Http3AsyncClient::EnsureConnected(uint32_t timeout_ms) {
     if (!connection_->StartHandshake()) {
         SetLastError("Failed to start QUIC handshake");
         ESP_LOGE(TAG, "Failed to start handshake");
+        lock.unlock();
         StopBackgroundTasks();
+        lock.lock();
         connection_.reset();
         CloseSocket();
         return false;
@@ -914,9 +921,10 @@ bool Http3AsyncClient::EnsureConnected(uint32_t timeout_ms) {
         ESP_LOGE(TAG, "Connection timeout");
     }
 
-    // Cleanup on failure
-    lock.lock();
+    // Cleanup on failure: stop the event loop before re-acquiring connection_mutex_
+    // so it can finish its current iteration and exit cleanly.
     StopBackgroundTasks();
+    lock.lock();
     connection_.reset();
     CloseSocket();
     return false;
@@ -1387,20 +1395,23 @@ bool Http3AsyncClient::StartBackgroundTasks() {
 }
 
 void Http3AsyncClient::StopBackgroundTasks() {
-    if (!event_loop_task_) {
+    TaskHandle_t task = event_loop_task_;
+    if (task == nullptr) {
+        return;
+    }
+
+    stop_tasks_.store(true);
+    WakeEventLoop();
+    if (xTaskGetCurrentTaskHandle() == task) {
         return;
     }
 
     ESP_LOGI(TAG, "Stopping background tasks");
-    stop_tasks_.store(true);
-    WakeEventLoop();
-
-    TaskHandle_t task = event_loop_task_;
-    const EventBits_t bits =
-        xEventGroupWaitBits(event_group_, EVENT_EVENT_LOOP_STOPPED, pdTRUE, pdFALSE, pdMS_TO_TICKS(1000));
-    if ((bits & EVENT_EVENT_LOOP_STOPPED) == 0 && task != nullptr) {
-        ESP_LOGW(TAG, "Event loop task did not finish, deleting");
-        vTaskDelete(task);
+    constexpr TickType_t kWaitIntervalTicks = pdMS_TO_TICKS(1000);
+    while ((xEventGroupWaitBits(event_group_, EVENT_EVENT_LOOP_STOPPED, pdTRUE, pdFALSE, kWaitIntervalTicks) &
+            EVENT_EVENT_LOOP_STOPPED) == 0) {
+        ESP_LOGW(TAG, "Waiting for HTTP/3 event loop task to stop");
+        WakeEventLoop();
     }
     event_loop_task_ = nullptr;
 }

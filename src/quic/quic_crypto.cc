@@ -7,10 +7,8 @@
 #include "quic/quic_constants.h"
 
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
-
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
-#include <mbedtls/private/sha256.h>
 #include <psa/crypto.h>
 
 #include <algorithm>
@@ -37,46 +35,58 @@ static constexpr size_t kHkdfHmacInputMaxSize = 96;
 //=============================================================================
 
 struct Sha256Context::Impl {
-    mbedtls_sha256_context ctx;
-    bool initialized = false;
+    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+    bool active = false;
 };
 
 Sha256Context::Sha256Context() : impl_(new Impl()) {
-    mbedtls_sha256_init(&impl_->ctx);
     Reset();
 }
 
 Sha256Context::~Sha256Context() {
-    mbedtls_sha256_free(&impl_->ctx);
+    psa_hash_abort(&impl_->op);
     delete impl_;
 }
 
 void Sha256Context::Reset() {
-    mbedtls_sha256_starts(&impl_->ctx, 0);  // 0 = SHA-256 (not SHA-224)
-    impl_->initialized = true;
+    // Hardware SHA on current ESP-IDF removes the legacy mbedtls_sha256_* API.
+    // PSA still reaches that accelerator.
+    psa_crypto_init();
+    psa_hash_abort(&impl_->op);
+    impl_->op = PSA_HASH_OPERATION_INIT;
+    impl_->active = psa_hash_setup(&impl_->op, PSA_ALG_SHA_256) == PSA_SUCCESS;
+    if (!impl_->active) {
+        psa_hash_abort(&impl_->op);
+    }
 }
 
 void Sha256Context::Update(const uint8_t* data, size_t len) {
-    if (impl_->initialized) {
-        mbedtls_sha256_update(&impl_->ctx, data, len);
+    if (impl_->active && psa_hash_update(&impl_->op, data, len) != PSA_SUCCESS) {
+        psa_hash_abort(&impl_->op);
+        impl_->active = false;
     }
 }
 
 void Sha256Context::Finish(uint8_t* out) {
-    if (impl_->initialized) {
-        mbedtls_sha256_finish(&impl_->ctx, out);
-        impl_->initialized = false;
+    if (!impl_->active) {
+        return;
     }
+    size_t out_len = 0;
+    if (psa_hash_finish(&impl_->op, out, 32, &out_len) != PSA_SUCCESS || out_len != 32) {
+        psa_hash_abort(&impl_->op);
+    }
+    impl_->active = false;
 }
 
 void Sha256Context::GetHash(uint8_t* out) const {
-    if (impl_->initialized) {
-        // Clone the context to get intermediate hash
-        mbedtls_sha256_context clone;
-        mbedtls_sha256_init(&clone);
-        mbedtls_sha256_clone(&clone, &impl_->ctx);
-        mbedtls_sha256_finish(&clone, out);
-        mbedtls_sha256_free(&clone);
+    if (!impl_->active) {
+        return;
+    }
+    psa_hash_operation_t clone = PSA_HASH_OPERATION_INIT;
+    size_t out_len = 0;
+    if (psa_hash_clone(&impl_->op, &clone) != PSA_SUCCESS ||
+        psa_hash_finish(&clone, out, 32, &out_len) != PSA_SUCCESS || out_len != 32) {
+        psa_hash_abort(&clone);
     }
 }
 
@@ -85,9 +95,11 @@ void Sha256Context::GetHash(uint8_t* out) const {
 //=============================================================================
 
 bool Sha256(const uint8_t* data, size_t len, uint8_t* out) {
-    int ret = mbedtls_sha256(data, len, out, 0);
-    if (ret != 0) {
-        ESP_LOGW(TAG, "Sha256 failed: %d", ret);
+    size_t out_len = 0;
+    psa_crypto_init();
+    const psa_status_t status = psa_hash_compute(PSA_ALG_SHA_256, data, len, out, 32, &out_len);
+    if (status != PSA_SUCCESS || out_len != 32) {
+        ESP_LOGW(TAG, "Sha256 failed: %ld", static_cast<long>(status));
         return false;
     }
     return true;
