@@ -20,6 +20,10 @@ Cases:
   stream ID, and stream handles may outlive the client.
 - `reconnect_close`: Closing the old stream must neither reset nor unregister
   the new stream with the same ID.
+- `idle_task_reuse`: After an idle disconnect the caller inherits the exited
+  loop's task handle. The same client must start a fresh loop and open a stream.
+- `live_loop`: A running loop cannot reconnect or wait for its own exit.
+  Cleanup must retire its handle once the loop signals completion.
 - `detached`: A handle from a disconnected connection is safe to destroy after
   its client, including after a new stream has reused its ID.
 - `write`: A rejected transport write must return an error to the caller and

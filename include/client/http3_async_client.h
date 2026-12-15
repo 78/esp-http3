@@ -565,6 +565,7 @@ private:
     // Network operations
     bool CreateSocket();
     void CloseSocket();
+    bool IsCurrentEventLoopTask() const;
     bool StartBackgroundTasks();
     void StopBackgroundTasks();
 

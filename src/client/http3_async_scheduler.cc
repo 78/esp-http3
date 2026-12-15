@@ -42,7 +42,7 @@ void Http3AsyncClient::Stop() {
 
     async_stop_requested_.store(true);
     WakeEventLoop();
-    if (event_loop_task_ != nullptr && xTaskGetCurrentTaskHandle() != event_loop_task_) {
+    if (event_loop_task_ && !IsCurrentEventLoopTask()) {
         constexpr TickType_t kStopTimeoutTicks = pdMS_TO_TICKS(1000);
         const EventBits_t bits =
             xEventGroupWaitBits(event_group_, EVENT_ASYNC_STOPPED, pdTRUE, pdFALSE, kStopTimeoutTicks);

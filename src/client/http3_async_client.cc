@@ -723,7 +723,7 @@ bool Http3AsyncClient::EnsureConnected(uint32_t timeout_ms) {
     }
 
     // The event loop task cannot reconnect or join itself after a disconnect.
-    if (xTaskGetCurrentTaskHandle() == event_loop_task_) {
+    if (IsCurrentEventLoopTask()) {
         return false;
     }
 
@@ -1375,6 +1375,13 @@ void Http3AsyncClient::CloseSocket() {
     }
 }
 
+bool Http3AsyncClient::IsCurrentEventLoopTask() const {
+    // After an idle disconnect the loop self-deletes, but its handle stays
+    // cached until cleanup. FreeRTOS can reuse that address for the caller.
+    return event_loop_task_ && xTaskGetCurrentTaskHandle() == event_loop_task_ &&
+           (xEventGroupGetBits(event_group_) & EVENT_EVENT_LOOP_STOPPED) == 0;
+}
+
 bool Http3AsyncClient::StartBackgroundTasks() {
     if (event_loop_task_) {
         return true;
@@ -1395,20 +1402,20 @@ bool Http3AsyncClient::StartBackgroundTasks() {
 }
 
 void Http3AsyncClient::StopBackgroundTasks() {
-    TaskHandle_t task = event_loop_task_;
-    if (task == nullptr) {
+    if (!event_loop_task_) {
         return;
     }
 
     stop_tasks_.store(true);
     WakeEventLoop();
-    if (xTaskGetCurrentTaskHandle() == task) {
+    if (IsCurrentEventLoopTask()) {
         return;
     }
 
     ESP_LOGI(TAG, "Stopping background tasks");
     constexpr TickType_t kWaitIntervalTicks = pdMS_TO_TICKS(1000);
-    while ((xEventGroupWaitBits(event_group_, EVENT_EVENT_LOOP_STOPPED, pdTRUE, pdFALSE, kWaitIntervalTicks) &
+    // Keep the exit signal visible until StartBackgroundTasks launches the next loop.
+    while ((xEventGroupWaitBits(event_group_, EVENT_EVENT_LOOP_STOPPED, pdFALSE, pdFALSE, kWaitIntervalTicks) &
             EVENT_EVENT_LOOP_STOPPED) == 0) {
         ESP_LOGW(TAG, "Waiting for HTTP/3 event loop task to stop");
         WakeEventLoop();

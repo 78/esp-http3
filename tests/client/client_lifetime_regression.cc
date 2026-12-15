@@ -39,10 +39,10 @@ void Deallocate(void* p) noexcept {std::free(p);}
 bool UsesPsram() noexcept {return false;}
 }
 namespace esp_http3 {
-class QuicConnection::Impl {public:int next_id=0;OnDisconnectedCallback disconnected;};
+class QuicConnection::Impl {public:int next_id=0;OnDisconnectedCallback disconnected;OnConnectedCallback connected;};
 QuicConnection::QuicConnection(SendCallback,const QuicConfig&):impl_(std::make_unique<Impl>()){}
 QuicConnection::~QuicConnection()=default;
-bool QuicConnection::StartHandshake(){return true;}
+bool QuicConnection::StartHandshake(){if(impl_->connected)impl_->connected();return true;}
 void QuicConnection::Close(int code,const std::string& reason){if(impl_->disconnected)impl_->disconnected(code,reason);}
 int QuicConnection::SendRequest(const std::string&,const std::string&,const std::vector<std::pair<std::string,std::string>>&,const uint8_t*,size_t){int id=impl_->next_id;impl_->next_id+=4;if(send_hook)send_hook();return id;}
 int QuicConnection::OpenStream(const std::string& m,const std::string& p,const std::vector<std::pair<std::string,std::string>>& h){return SendRequest(m,p,h,nullptr,0);}
@@ -56,7 +56,7 @@ QuicConnection::Stats QuicConnection::GetStats() const{return {};}
 bool QuicConnection::GetPrivateKey(uint8_t*) const{return false;}
 bool QuicConnection::GetPublicKey(uint8_t*) const{return false;}
 void QuicConnection::SetOnDisconnected(OnDisconnectedCallback callback){impl_->disconnected=std::move(callback);}
-void QuicConnection::SetOnConnected(OnConnectedCallback){}
+void QuicConnection::SetOnConnected(OnConnectedCallback callback){impl_->connected=std::move(callback);}
 void QuicConnection::SetOnResponse(OnResponseCallback){}
 void QuicConnection::SetOnStreamData(OnStreamDataCallback){}
 void QuicConnection::SetOnStreamWritable(OnStreamWritableCallback){}
@@ -74,6 +74,44 @@ void Connect(Http3AsyncClient& client){
     client.stop_tasks_.store(false);
 }
 std::unique_ptr<Http3Stream> Open(Http3AsyncClient& c){Http3Request request;request.path="/test";request.streaming_upload=true;return c.Open(request);}
+void IdleTaskReuse() {
+    Http3AsyncClientConfig config;
+    config.hostname = "127.0.0.1";
+    config.connect_timeout_ms = 100;
+    Http3AsyncClient client(config);
+    Connect(client);
+    client.event_loop_task_ = xTaskGetCurrentTaskHandle();
+    {
+        std::lock_guard<std::mutex> lock(client.connection_mutex_);
+        client.OnDisconnected(0, "idle timeout");
+    }
+    // The old event loop has exited. Its TCB now belongs to the caller.
+    xEventGroupSetBits(client.event_group_, Http3AsyncClient::EVENT_EVENT_LOOP_STOPPED |
+                                            Http3AsyncClient::EVENT_ASYNC_STOPPED);
+    char new_loop;
+    next_task_handle = &new_loop;
+    assert(client.Start());
+    assert(client.IsConnected() && client.event_loop_task_ == &new_loop);
+    assert(!client.needs_cleanup_ && !client.stop_tasks_);
+    assert(Open(client));
+    client.Disconnect();
+    xEventGroupSetBits(client.event_group_, Http3AsyncClient::EVENT_EVENT_LOOP_STOPPED);
+}
+
+void LiveLoopCannotReconnect() {
+    Http3AsyncClient client({});
+    Connect(client);
+    client.event_loop_task_ = xTaskGetCurrentTaskHandle();
+    client.Disconnect();
+    assert(!client.Start());
+    assert(client.needs_cleanup_ && client.event_loop_task_ == xTaskGetCurrentTaskHandle());
+    client.StopBackgroundTasks();  // Must not join itself.
+    assert(client.event_loop_task_ == xTaskGetCurrentTaskHandle());
+    xEventGroupSetBits(client.event_group_, Http3AsyncClient::EVENT_EVENT_LOOP_STOPPED);
+    client.StopBackgroundTasks();
+    assert(!client.event_loop_task_);
+}
+
 void ResponseBeforeRegistration(){
     Http3AsyncClient c({});Connect(c);
     std::thread response;
@@ -373,6 +411,8 @@ void GzipLegacyReadAhead() {
 #endif
 }
 int main(int argc,char** argv){std::string test=argc>1?argv[1]:"all";if(test=="registration"||test=="all")ResponseBeforeRegistration();if(test=="reconnect"||test=="all")ReconnectKeepsNewStream();if(test=="reconnect_close"||test=="all")ReconnectCloseKeepsNewStream();if(test=="detached"||test=="all")DetachedStreamOutlivesClient();if(test=="write"||test=="all")FailedWriteIsError();if(test=="finish"||test=="all")FailedQueuedFinishIsError();if(test=="close_fin"||test=="all")CloseRacingResponseFin();if(test=="cancel"||test=="all")CancelUnfinishedResponseStillResets();if(test=="gzip_chunks"||test=="all")GzipChunkedAndFin();if(test=="gzip_members"||test=="all")GzipMembersAndHeader();if(test=="gzip_errors"||test=="all")GzipCorruptionAndBounds();if(test=="encoding"||test=="all")EncodingCompatibility();if(test=="no_content"||test=="all")NoContentResponses();
+if(test=="idle_task_reuse"||test=="all")IdleTaskReuse();
+if(test=="live_loop"||test=="all")LiveLoopCannotReconnect();
 #ifdef HTTP3_HOST_TINFL_TEST_ADAPTER
 if(test=="gzip_legacy"||test=="all")GzipLegacyReadAhead();
 #endif
